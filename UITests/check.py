@@ -14,13 +14,16 @@ with tempfile.TemporaryDirectory(dir=out) as temp:
                CLANG_MODULE_CACHE_PATH=str(work/"cache"))
     subprocess.run(["xcrun", "swift", root/"UITests/Probe.swift", out], cwd=work, env=env, check=True)
     source = (root / "Sources/main.swift").read_text()
-    scanner = work / "Scanner.swift"
-    scanner.write_bytes((root / "Sources/Scanner.swift").read_bytes())
+    sources = []
+    for f in ["Sources/Scanner.swift","Sources/FileBatch.swift","Sources/BatchPanel.swift","Tests/ImageFixtures.swift","Tests/DocumentTests.swift"]:
+        path = work / Path(f).name
+        path.write_bytes((root / f).read_bytes())
+        sources.append(path)
     main = work / "main.swift"
     main.write_text(source)
-    cmd = ["xcrun", "swiftc", "-target", platform.machine() + "-apple-macosx13.0", scanner, main]
+    cmd = ["xcrun", "swiftc", "-target", platform.machine() + "-apple-macosx13.0", *sources, main]
     subprocess.run(cmd + ["-typecheck"], cwd=work, env=env, check=True)
     # Same-file extension can inspect the production AppKit controls.
-    main.write_text(source + "\n" + (root/"UITests/Render.swift").read_text())
+    main.write_text(source + "\n" + (root/"UITests/Render.swift").read_text() + "\n" + (root/"UITests/BatchRender.swift").read_text())
     subprocess.run(cmd + ["-D", "OFFLINE_UI", "-o", work/"preview"], cwd=work, env=env, check=True)
     subprocess.run([work/"preview", out], cwd=work, env=env, check=True)

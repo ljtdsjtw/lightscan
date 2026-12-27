@@ -122,6 +122,8 @@ for orientation in [1, 3, 6, 8] {
 
 check(try ImageFixtures.verify(in: directory), "八种方向多码排序及透明底黑白码")
 
+try DocumentTests.verify(in:directory)
+
 if CommandLine.arguments.contains("--probe") {
     check(try PartitionTests.pages(qr) == 4, "四种大小混排，包括相邻、同行和重复内容")
     let code = qr("TINY")

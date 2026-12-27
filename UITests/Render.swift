@@ -41,6 +41,8 @@ extension AppDelegate {
         check(textView.frame.width <= scroll.contentView.bounds.width + 1)
         check(textView.frame.width >= scroll.contentView.bounds.width - 2)
         check(scroll.frame.height >= 100)
+        check(statusLabel.bounds.width >= 160 && statusLabel.bounds.height > 10 && !statusLabel.isHiddenOrHasHiddenAncestor)
+        if !sourceLabel.isHidden { check(sourceLabel.bounds.width >= 450) }
         check(view.bounds.width <= (small ? 540 : 580))
         print(name, "view", view.bounds.size, "picker", picker.frame.width,
               "scroll", scroll.frame.size, "document", textView.frame.size, "offset", scroll.contentView.bounds.origin.y)

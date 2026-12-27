@@ -174,6 +174,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     private var hotKey: EventHotKeyRef?
     private var eventHandler: EventHandlerRef?
     private var session = ScanSession()
+    private var ledger: ScanLedger?
+    private var reviewPanel: BatchPanel?
+    private var ledgerButton: NSButton!
+    private var stopButton: NSButton!
+    private var sourceLabel: NSTextField!
+    private var fileProgress: Progress?
+    private let fileQueue = DispatchQueue(label:"LightScan.documents",qos:.userInitiated)
     #if OFFLINE_UI
     private var scanImage: (CGImage, Bool) throws -> QRScanner.Report = { _, _ in throw ScannerError.unreadableImage }
     private var writeText: (String) -> Bool = { _ in false }
@@ -250,7 +257,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         #if !OFFLINE_UI
         window.center()
         #endif
-        let root = window.contentView!
+        let root = FileDropView(frame:window.contentView!.bounds)
+        root.acceptsFiles = { [weak self] in
+            guard let self else { return false }
+            return !self.session.busy && self.window.attachedSheet == nil
+        }
+        root.receive = { [weak self] urls in
+            guard let self, let token = self.begin(.choosing,"正在读取文件…") else { return }
+            self.readFiles(urls.map(ScanInput.file),token:token)
+        }
+        window.contentView = root
         let stack = NSStackView()
         stack.orientation = .vertical
         stack.alignment = .leading
@@ -275,7 +291,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         header.alignment = .centerY
         stack.addArrangedSubview(header)
         header.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
-        stack.addArrangedSubview(label("自动复制首条和选中的结果。", size: 14, color: .secondaryLabelColor))
 
         scanButton = button("框选屏幕扫码     ⌥⇧Q", action: #selector(scanScreen))
         scanButton.image = NSImage(systemSymbolName: "viewfinder", accessibilityDescription: nil)
@@ -289,13 +304,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         scanButton.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
         scanButton.heightAnchor.constraint(equalToConstant: 38).isActive = true
 
-        fileButton = button("选择图片…", action: #selector(scanFile))
-        clipboardButton = button("识别剪贴板图片", action: #selector(scanClipboard))
+        fileButton = button("选择图片或 PDF…", action: #selector(scanFile))
+        clipboardButton = button("识别剪贴板", action: #selector(scanClipboard))
         fileButton.keyEquivalent = "o"
         clipboardButton.keyEquivalent = "v"
         for control in [fileButton!, clipboardButton!] { control.keyEquivalentModifierMask = .command }
-        fileButton.toolTip = "选择图片（⌘O）"
-        clipboardButton.toolTip = "识别剪贴板图片（⌘V）"
+        fileButton.toolTip = "多选图片或 PDF（⌘O）"
+        clipboardButton.toolTip = "识别已复制的图片、文件或 PDF（⌘V）"
         let inputs = NSStackView(views: [fileButton, clipboardButton])
         inputs.distribution = .fillEqually
         inputs.spacing = 10
@@ -311,8 +326,33 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         statusLabel.setAccessibilityLabel("扫码状态")
         statusLabel.maximumNumberOfLines = 2
         statusLabel.lineBreakMode = .byTruncatingTail
-        stack.addArrangedSubview(statusLabel)
-        statusLabel.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
+        statusLabel.setContentCompressionResistancePriority(.defaultLow,for:.horizontal)
+        sourceLabel = NSTextField(labelWithString:"")
+        sourceLabel.font = .systemFont(ofSize:12)
+        sourceLabel.textColor = .secondaryLabelColor
+        sourceLabel.lineBreakMode = .byTruncatingMiddle
+        sourceLabel.maximumNumberOfLines = 1
+        sourceLabel.setContentCompressionResistancePriority(.defaultLow,for:.horizontal)
+        sourceLabel.isHidden = true
+        ledgerButton = button("扫描清单",action:#selector(review))
+        ledgerButton.image = NSImage(systemSymbolName:"list.bullet.rectangle",accessibilityDescription:nil)
+        ledgerButton.imagePosition = .imageLeading
+        ledgerButton.controlSize = .regular
+        ledgerButton.toolTip = "核对每个文件和页码，导出 CSV 或 JSON"
+        stopButton = button("取消",action:#selector(stopFiles))
+        stopButton.controlSize = .regular
+        stopButton.keyEquivalent = "\u{1b}"
+        let statusRow = NSStackView(views:[statusLabel,ledgerButton,stopButton])
+        statusRow.alignment = .centerY
+        statusRow.spacing = 8
+        statusRow.distribution = .fill
+        statusLabel.setContentHuggingPriority(.defaultLow,for:.horizontal)
+        statusLabel.widthAnchor.constraint(greaterThanOrEqualToConstant:160).isActive = true
+        ledgerButton.setContentCompressionResistancePriority(.required,for:.horizontal)
+        stack.addArrangedSubview(statusRow)
+        statusRow.widthAnchor.constraint(equalTo:stack.widthAnchor).isActive = true
+        stack.addArrangedSubview(sourceLabel)
+        sourceLabel.widthAnchor.constraint(equalTo:stack.widthAnchor).isActive = true
         picker = NSPopUpButton()
         picker.target = self
         picker.action = #selector(selectResult)
@@ -368,6 +408,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         textView.textContainer?.containerSize = NSSize(width: 0, height: CGFloat.greatestFiniteMagnitude)
         textView.textContainer?.widthTracksTextView = true
         scroll.documentView = textView
+        textView.unregisterDraggedTypes()
         stack.addArrangedSubview(scroll)
         scroll.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
         scroll.heightAnchor.constraint(greaterThanOrEqualToConstant: 100).isActive = true
@@ -401,8 +442,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         let scan = NSMenuItem(title: "框选屏幕扫码", action: #selector(scanScreen), keyEquivalent: "q")
         scan.keyEquivalentModifierMask = [.option, .shift]
         menu.addItem(scan)
-        menu.addItem(withTitle: "选择图片…", action: #selector(scanFile), keyEquivalent: "")
-        menu.addItem(withTitle: "识别剪贴板图片", action: #selector(scanClipboard), keyEquivalent: "")
+        menu.addItem(withTitle: "选择图片或 PDF…", action: #selector(scanFile), keyEquivalent: "")
+        menu.addItem(withTitle: "识别剪贴板", action: #selector(scanClipboard), keyEquivalent: "")
         menu.addItem(.separator())
         menu.addItem(withTitle: "显示主窗口", action: #selector(showWindow), keyEquivalent: "")
         menu.addItem(withTitle: "退出", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "")
@@ -449,6 +490,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
 
     private func updateControls() {
         let available = !session.busy
+        stopButton.isHidden = fileProgress == nil
+        ledgerButton.isHidden = !available || ledger == nil
+        ledgerButton.isEnabled = available && ledger != nil
+        if let ledger {
+            ledgerButton.title = ledger.reviewCount == 0 ? "扫描清单" : "扫描清单 · 待查 \(ledger.reviewCount)"
+        }
+        let shown = search?.index ?? (search == nil ? session.index : -1)
+        let origin = available ? ledger?.source(at:shown) : nil
+        sourceLabel.stringValue = origin ?? ""
+        sourceLabel.toolTip = origin
+        sourceLabel.isHidden = origin == nil
         for button in [scanButton!, fileButton!, clipboardButton!] { button.isEnabled = available }
         detailedButton.isEnabled = available
         let row = search?.row ?? session.index
@@ -483,15 +535,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         copyButton.keyEquivalent = !editing && search != nil ? "\r" : ""
         clipboardButton.keyEquivalent = editing ? "" : "v"
         pasteItem?.keyEquivalent = editing ? "v" : ""
-        if editing {
+        if fileProgress != nil {
+            shortcutHint.stringValue = "Esc 取消扫描"
+        } else if editing {
             shortcutHint.stringValue = search?.index == nil
                 ? "输入内容或 #序号    Esc 退出查找"
                 : "↑ ↓ 预览    回车选用并复制    Esc 退出查找"
         } else if let search {
             shortcutHint.stringValue = search.index == nil ? "⌘F 继续查找" : "⌘F 继续查找    回车选用并复制"
         } else {
-            shortcutHint.stringValue = "⌘O 选择图片    ⌘V 识别剪贴板" +
-                (session.results.count > 1 ? "    ⌘[ / ⌘] 切换结果    ⌘F 查找" : "")
+            shortcutHint.stringValue = session.results.count > 1
+                ? "⌘O 选文件    ⌘V 粘贴    ⌘[ / ⌘] 切换    ⌘F 查找"
+                : "拖入图片或 PDF    ⌘O 选文件    ⌘V 粘贴"
         }
     }
 
@@ -585,7 +640,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     }
 
     private func begin(_ phase: ScanSession.Phase, _ message: String) -> UUID? {
-        guard !session.busy else { return nil }
+        guard !session.busy, window.attachedSheet == nil else { return nil }
         endSearch()
         guard let token = session.begin(phase, detailed: detailedButton.state == .on) else { return nil }
         updateControls()
@@ -614,7 +669,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
             alert.messageText = "框选扫码需要屏幕录制权限"
             alert.informativeText = "在“隐私与安全性”的“屏幕与系统音频录制”或“屏幕录制”中开启轻扫码，再按提示重新打开应用。"
             alert.addButton(withTitle: "打开系统设置")
-            alert.addButton(withTitle: "选择图片…")
+            alert.addButton(withTitle: "选择图片或 PDF…")
             alert.addButton(withTitle: "取消").keyEquivalent = "\u{1b}"
             let answer = alert.runModal()
             cancel(token, "未开启屏幕录制")
@@ -673,32 +728,87 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     }
 
     @objc func scanFile() {
-        guard let token = begin(.choosing, "正在选择图片…") else { return }
+        guard let token = begin(.choosing, "正在选择文件…") else { return }
         showWindow()
         let panel = NSOpenPanel()
-        panel.title = "选择包含二维码的图片"
-        panel.allowedContentTypes = [.image]
-        panel.allowsMultipleSelection = false
+        panel.title = "选择图片或 PDF"
+        panel.allowedContentTypes = [.image,.pdf]
+        panel.allowsMultipleSelection = true
         panel.canChooseDirectories = false
-        panel.beginSheetModal(for: window) { [self] response in
-            guard response == .OK, let url = panel.url else { cancel(token, "已取消选择"); return }
-            decode(token) { try QRScanner.image(at: url) }
+        panel.beginSheetModal(for:window) { [self] response in
+            guard response == .OK, !panel.urls.isEmpty else { cancel(token,"已取消选择"); return }
+            readFiles(panel.urls.map(ScanInput.file),token:token)
         }
     }
 
     @objc func scanClipboard() {
-        guard let token = begin(.clipboard, "正在读取剪贴板…") else { return }
+        guard let token = begin(.clipboard,"正在读取剪贴板…") else { return }
         showWindow()
-        let board = NSPasteboard.general
-        if let image = NSImage(pasteboard: board),
-           let cgImage = image.cgImage(forProposedRect: nil, context: nil, hints: nil) {
+        readClipboard(.general,token:token)
+    }
+
+    private func readClipboard(_ board: NSPasteboard, token: UUID) {
+        // Finder can offer both a file list and a preview of its first item.
+        let files = ScanInput.files(on:board)
+        if !files.isEmpty {
+            readFiles(files.map(ScanInput.file),token:token)
+        } else if let pdf = board.data(forType:.pdf) {
+            readFiles([.pdf(pdf)],token:token)
+        } else if let image = NSImage(pasteboard: board),
+                  let cgImage = image.cgImage(forProposedRect:nil,context:nil,hints:nil) {
             decode(token) { cgImage }
-        } else if let urls = board.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL],
-                  let url = urls.first {
-            decode(token) { try QRScanner.image(at: url) }
         } else {
-            showError("剪贴板里没有图片，请先复制图片。", token)
+            showError("请先复制图片或 PDF",token)
         }
+    }
+
+    private func readFiles(_ inputs: [ScanInput], token: UUID) {
+        guard session.advance(token,to:.decoding) else { return }
+        let operation = Progress(totalUnitCount:Int64(inputs.count))
+        fileProgress = operation
+        updateControls()
+        status("正在识别 \(inputs.count) 个文件…")
+        let recognize = scanner()
+        let automaticCopy = inputs.count == 1 && !inputs[0].isPDF
+        fileQueue.async { [weak self] in
+            var last = -Double.infinity
+            let ledger = FileBatch.scan(inputs,recognize:recognize,cancelled:{ operation.isCancelled }) { step in
+                let now = ProcessInfo.processInfo.systemUptime
+                guard now-last >= 0.10 else { return }
+                last = now
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, self.session.ticket == token, !operation.isCancelled else { return }
+                    self.status(step.label)
+                }
+            }
+            guard let ledger, !operation.isCancelled else { return }
+            let report = ledger.report
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.session.ticket == token, !operation.isCancelled else { return }
+                self.fileProgress = nil
+                self.display(report,token,ledger:ledger,automaticCopy:automaticCopy)
+            }
+        }
+    }
+
+    @objc private func stopFiles() {
+        guard let fileProgress, let token = session.ticket else { return }
+        fileProgress.cancel()
+        self.fileProgress = nil
+        cancel(token,"已取消扫描")
+    }
+
+    @objc private func review() {
+        guard !session.busy, let ledger, window.attachedSheet == nil else { return }
+        let current = search?.index ?? (search == nil ? session.index : -1)
+        let panel = BatchPanel(ledger,current:current)
+        reviewPanel = panel
+        panel.pickResult = { [weak self] index in
+            guard let self else { return }
+            if self.session.index == index && self.search == nil { self.copyResult() }
+            else { self.select(index) }
+        }
+        window.beginSheet(panel.window) { [weak self] _ in self?.reviewPanel = nil }
     }
 
     private func decode(_ token: UUID, _ source: @escaping () throws -> CGImage) {
@@ -716,14 +826,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         }
     }
 
-    private func display(_ report: QRScanner.Report, _ token: UUID, error: String? = nil) {
+    private func display(_ report: QRScanner.Report, _ token: UUID, error: String? = nil,
+                         ledger: ScanLedger? = nil, automaticCopy: Bool = true) {
         guard session.finish(token, replacing: report) else { return }
+        self.ledger = ledger
         titles = ScanSession.titles(for:session.results)
         populatePicker()
         choices.isHidden = session.results.count < 2
-        showSelection()
+        showSelection(copy:automaticCopy)
         if let error {
             status(error, error: true)
+        } else if let ledger, !automaticCopy || !session.canCopy {
+            if ledger.entries.count == 1, let row = ledger.entries.first, row.value == nil {
+                status(row.name + " · " + row.statusText,error:true)
+            } else {
+                status(ledger.summary)
+            }
         } else if !session.canCopy {
             if report.failedRegions > 0 && report.failedRegions == report.regionCount {
                 status("\(report.failedRegions) 个分区识别失败", error: true)
@@ -739,11 +857,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         textView.scrollRangeToVisible(NSRange(location: 0, length: 0))
     }
 
-    private func showSelection() {
+    private func showSelection(copy: Bool = true) {
         if !choices.isHidden { picker.selectItem(at: session.index) }
         showText(session.value ?? "")
         updateControls()
-        if session.canCopy { copyResult() }
+        if copy && session.canCopy { copyResult() }
     }
 
     private func showError(_ message: String, _ token: UUID) {
